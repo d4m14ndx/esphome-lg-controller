@@ -444,8 +444,26 @@ void test_captured_ducted_unit_frames() {
  CHECK(sent[5]==0xE8); CHECK(sent[10]==0); CHECK(sent[2]==0x80);
 }
 
+// Frames captured on 4 December 2026 from the same installation while cooling. The wall
+// controller's own sensor read 29.5 degrees; the unit regulated on its return-air thermistor
+// (thermistor setting 0) at 23.5 degrees. The slave reports the sensor the unit uses.
+void test_slave_reports_temperature_the_unit_uses() {
+ const protocol::Frame master{0xA8,0x02,0x80,0,0,0x8C,0x09,0x27,0,0,0,0,0xB3};
+ const protocol::Frame unit{0xC8,0x02,0x00,0,0,0x8C,0x09,0x5B,0,0,0,0,0xEF};
+ Fixture f(4,true);
+ f.controller.timeouts.at("initial_send")();
+ f.receive(master); f.send_next();
+ CHECK(f.controller.current_temperature==29.5f); // Unit setting not known yet.
+ f.receive(unit); CHECK(f.controller.current_temperature==23.5f);
+ f.receive(master); CHECK(f.controller.current_temperature==23.5f);
+ // Unit switched to the controller's thermistor: the master's reading applies again.
+ f.receive(make({0xC8,0x02,0x00,0,0,0x8C,0x19,0x5B,0,0,0,0}));
+ f.receive(master); CHECK(f.controller.current_temperature==29.5f);
+}
+
 int main() {
  test_captured_ducted_unit_frames();
+ test_slave_reports_temperature_the_unit_uses();
  test_status_fields_overlay_only_their_bits();
  test_slave_sends_status_field_with_slave_header();
  test_type_a_fields_wait_for_unit_settings();

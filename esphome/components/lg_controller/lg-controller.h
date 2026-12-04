@@ -349,6 +349,8 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     uint8_t momentary_sent_ = 0;
 
     LgSwitch* thermistor_2th_ = nullptr;
+    // Slave only: whether the unit's last status said it regulates on its own thermistor.
+    bool unit_uses_own_thermistor_ = false;
 
     protocol::FrameParser frame_parser_{};
     uint32_t last_recv_millis_ = 0;
@@ -1941,8 +1943,16 @@ private:
 
         bool read_temp = false;
         if (slave_) {
-            // Let the slave controller report the temperature from the master.
-            read_temp = (sender == MessageSender::Master);
+            // Report the temperature the unit regulates on. The unit's status carries the active
+            // thermistor setting: with its own thermistor, its room temperature is that sensor;
+            // otherwise report the master's reading as before. The master keeps sending its own
+            // sensor's temperature even when the unit doesn't use it.
+            if (sender == MessageSender::Unit) {
+                unit_uses_own_thermistor_ = ((buffer[6] >> 4) & 0x3) == 0;
+                read_temp = unit_uses_own_thermistor_;
+            } else {
+                read_temp = (sender == MessageSender::Master && !unit_uses_own_thermistor_);
+            }
         } else {
             // Report the unit's room temperature only if we're using the internal thermistor.
             // With an external temperature sensor, some units report the temperature we sent and
