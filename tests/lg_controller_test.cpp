@@ -19,7 +19,7 @@ struct Fixture {
  LgSelect selects[5]; LgNumber numbers[6]; sensor::Sensor sensors[5];
  binary_sensor::BinarySensor binaries[4]; LgSwitch switches[11];
  LgController controller;
- explicit Fixture(uint8_t count=0, bool slave=false, sensor::Sensor* room=nullptr) : controller(
+ explicit Fixture(uint8_t count=0, bool slave=false, sensor::Sensor* room=nullptr, bool keep_flash=false) : controller(
   &pin,room,&selects[0],&selects[1],&selects[2],&selects[3],&selects[4],
   &numbers[0],&numbers[1],&numbers[2],&numbers[3],nullptr,&numbers[4],
   &sensors[0],&sensors[1],&sensors[2],&sensors[3],
@@ -27,7 +27,7 @@ struct Fixture {
   &switches[0],&switches[1],&switches[2],
   &switches[3],&switches[4],&switches[5],&switches[6],
   &switches[7],&switches[8],&switches[9],&switches[10],false,slave,0,count,0,false) {
-   test_now=0;
+   test_now=0; if (!keep_flash) test_flash.clear();
    controller.set_configured_zone_count_sensor(&sensors[4]);
    controller.setup();
  }
@@ -39,6 +39,7 @@ struct Fixture {
  void tick(uint32_t elapsed) { test_now+=elapsed; controller.intervals.at("update")(); }
  void ready() {
   controller.timeouts.at("initial_send")(); tick(10000);
+  if (controller.tx.empty()) tick(80000); // A zoned master first waits for the unit's zones.
   CHECK(controller.tx.size()==1);
   protocol::Frame echo{}; std::copy(controller.tx.back().begin(),controller.tx.back().end(),echo.begin());
   receive(echo); controller.tx.clear();
@@ -461,7 +462,44 @@ void test_slave_reports_temperature_the_unit_uses() {
  f.receive(master); CHECK(f.controller.current_temperature==29.5f);
 }
 
+// The unit's captured status with only zone 4 open. A master that restarts must not close it.
+void test_master_boot_keeps_zones() {
+ const protocol::Frame unit{0xC8,0x02,0x00,0,0,0x8C,0x09,0x5B,0,0,0,0,0xEF};
+ {
+  Fixture f(4); f.controller.timeouts.at("initial_send")();
+  f.tick(60000); CHECK(f.controller.tx.empty()); // Zones unknown: stay quiet.
+  f.receive(unit); auto sent=f.send_next();
+  CHECK(sent[0]==0xA8); CHECK((sent[5]&0x78)==0x08);
+  f.receive(unit); CHECK(f.switches[6].state); CHECK(!f.switches[3].state);
+ }
+ {
+  Fixture f(4,false,nullptr,true); f.controller.timeouts.at("initial_send")(); // Restart: from flash.
+  CHECK(f.switches[6].state);
+  f.tick(10000); CHECK(f.controller.tx.size()==1);
+  CHECK((f.controller.tx.back()[5]&0x78)==0x08);
+ }
+ {
+  Fixture f(4); f.controller.timeouts.at("initial_send")();
+  f.tick(90000); CHECK(f.controller.tx.size()==1); // Unit silent: all open, never all closed.
+  CHECK((f.controller.tx.back()[5]&0x78)==0x78);
+ }
+}
+
+// A master regulates on the external sensor, and falls back to the unit's own when it is lost.
+void test_master_external_sensor_and_fallback() {
+ sensor::Sensor room; room.state=22.76f;
+ Fixture f(4,false,&room); f.controller.timeouts.at("initial_send")();
+ f.receive({0xC8,0x02,0x00,0,0,0x8C,0x09,0x5B,0,0,0,0,0xEF});
+ auto sent=f.send_next();
+ CHECK(((sent[6]>>4)&3)==1); CHECK((sent[7]&0x3F)==26); // 23.0 degrees, controller thermistor.
+ CHECK(f.controller.current_temperature==23.0f);
+ room.state=NAN;
+ auto later=f.advance(21); CHECK(!later.empty()); CHECK(((later.back()[6]>>4)&3)==0);
+}
+
 int main() {
+ test_master_boot_keeps_zones();
+ test_master_external_sensor_and_fallback();
  test_captured_ducted_unit_frames();
  test_slave_reports_temperature_the_unit_uses();
  test_status_fields_overlay_only_their_bits();

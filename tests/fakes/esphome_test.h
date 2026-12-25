@@ -41,8 +41,11 @@ public:
  void set_interval(const std::string& n, uint32_t, std::function<void()> f) { intervals[n] = f; }
 };
 class InternalGPIOPin { public: bool high = true; bool digital_read() const { return high; } };
-struct ESPPreferenceObject { template<class T> bool load(T*) { return false; } template<class T> bool save(T*) { return true; } };
-struct Preferences { template<class T> ESPPreferenceObject make_preference(uint32_t) { return {}; } void sync() {} };
+inline std::map<uint32_t, std::vector<uint8_t>> test_flash;
+struct ESPPreferenceObject { uint32_t key = 0;
+ template<class T> bool load(T* v) { auto it=test_flash.find(key); if (it==test_flash.end() || it->second.size()!=sizeof(T)) return false; std::memcpy(v,it->second.data(),sizeof(T)); return true; }
+ template<class T> bool save(const T* v) { auto* p=reinterpret_cast<const uint8_t*>(v); test_flash[key].assign(p,p+sizeof(T)); return true; } };
+struct Preferences { template<class T> ESPPreferenceObject make_preference(uint32_t key) { return {key}; } void sync() {} };
 inline Preferences test_preferences;
 inline Preferences* global_preferences = &test_preferences;
 struct Application { unsigned reboots = 0; void safe_reboot() { ++reboots; } };

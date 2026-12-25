@@ -431,6 +431,13 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     };
     NVSStorage nvs_storage_;
 
+    // Zone relays, saved so that a master knows them before the unit's first status after a boot.
+    static constexpr uint32_t ZONE_STORAGE_VERSION = 2843701U; // Change if ZoneStorage changes
+    struct ZoneStorage {
+        uint8_t known = 0;
+        uint8_t on = 0;
+    };
+
     const bool fahrenheit_;
 
     // Whether a message came from the HVAC unit, a master controller, or a slave controller.
@@ -884,6 +891,9 @@ public:
             }
         }
         publish_capabilities();
+        if (!slave_) {
+            restore_zones();
+        }
 
         while (UARTDevice::available() > 0) {
             uint8_t b;
@@ -1276,6 +1286,44 @@ private:
         return true;
     }
 
+    ESPPreferenceObject zone_preference() {
+        return global_preferences->make_preference<ZoneStorage>(this->get_object_id_hash() ^ ZONE_STORAGE_VERSION);
+    }
+
+    void save_zones() {
+        ZoneStorage saved;
+        for (size_t i = 0; i < 8; ++i) {
+            saved.known |= uint8_t(zone_state_known_[i]) << i;
+            saved.on |= uint8_t(zone_state_known_[i] && zones_on_[i]) << i;
+        }
+        zone_preference().save(&saved);
+    }
+
+    void restore_zones() {
+        ZoneStorage saved;
+        if (!zone_preference().load(&saved)) {
+            return;
+        }
+        for (size_t i = 0; i < zone_count_; ++i) {
+            if ((saved.known >> i) & 1) {
+                zone_state_known_[i] = true;
+                zones_on_[i] = (saved.on >> i) & 1;
+                if (zone_switches_[i] != nullptr) {
+                    zone_switches_[i]->publish_state(zones_on_[i]);
+                }
+            }
+        }
+    }
+
+    // A master speaks first after a boot. Until a zone is known, either from flash or from the
+    // unit's status, a status frame would tell the unit to close it.
+    bool zones_unknown() const {
+        if (last_recv_status_[0] != 0) {
+            return false; // Unknown zones are copied from the unit's status.
+        }
+        return std::any_of(zone_state_known_, zone_state_known_ + zone_count_, [](bool known) { return !known; });
+    }
+
     // Toggle a zone relay while keeping Home Assistant and the controller state in sync.
     void set_zone_state(size_t index, bool enabled, bool from_status = false) {
         if (!validate_zone_control(index)) {
@@ -1294,6 +1342,7 @@ private:
         if (zone_switches_[index] != nullptr) {
             zone_switches_[index]->publish_state(enabled);
         }
+        save_zones();
         if (!from_status) {
             pending_status_change_ = true;
         }
@@ -1648,6 +1697,14 @@ private:
             std::copy(send_buf_, send_buf_ + MsgLen, status_frame.begin());
             std::copy(zones_on_, zones_on_ + 8, zone_states.begin());
             std::copy(zone_state_known_, zone_state_known_ + 8, controlled_zones.begin());
+            if (zones_unknown()) {
+                // The unit never reported them. Open is the safe choice for airflow.
+                for (size_t i = 0; i < zone_count_; ++i) {
+                    if (!zone_state_known_[i]) {
+                        zone_states[i] = controlled_zones[i] = true;
+                    }
+                }
+            }
             protocol::encode_status_zones(status_frame, zone_count_, zone_states, controlled_zones);
             std::copy(status_frame.begin(), status_frame.end(), send_buf_);
         }
@@ -2630,6 +2687,10 @@ private:
         }
 
         if (!transmit_enabled_ || (slave_ && is_initializing_)) {
+            return;
+        }
+        // Give the unit time to report its zones (it sends a status about every minute).
+        if (!slave_ && !initial_status_sent_ && now < 90000 && zones_unknown()) {
             return;
         }
 
